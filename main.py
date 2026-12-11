@@ -11,12 +11,15 @@
     issueLimitation.limitPerId / collectionId
   - conditionProducts 數量 = 適用商品數（708 個那個數字）
 
-限制（老實寫出來）：
-  這個 _payload.json 沒有每個 1 元商品的「剩餘 / 總量 / 已售」，
-  庫存要登入才查得到（/api/cart/v3 沒登入回 403），
-  所以 GitHub 上跑的版本不寫剩餘張數，只寫狀態、原價、1 元價和連結。
-  截圖裡那個機器人有剩餘張數，是另外維護商品清單再查的，
-  不是這個公開頁面直接給的。
+庫存怎麼來（2026-12-11 實測修正）：
+  新客頁的 _payload.json 本身沒有「剩餘 / 總量 / 已售」，
+  但每個商品自己的公開頁面有：
+    https://giftshop-tw.line.me/products/<id>/_payload.json
+  裡面 detailProduct.stockQuantity 就是剩餘張數（不用登入），
+  總量在文案 sellerSpecialComment / description 的「限量 X,XXX 份」，
+  已售 = 總量 - 剩餘。抓不到時才顯示未公開。
+  驗證：322609975 在 2026-12-11 約 14:11 剩餘 4,561、總量 9,400、已售 4,839；
+  322609983（麥當勞）剩餘 2,500、總量 2,500、已售 0。
 
 用法（GitHub Actions）：
   Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -25,6 +28,7 @@
 """
 import json
 import os
+import re
 import sys
 import urllib.request
 from datetime import datetime, timezone, timedelta
@@ -72,6 +76,39 @@ def fetch_payload():
         return json.load(r)
 
 
+def fetch_product_stock(product_id):
+    """回傳 (剩餘, 總量, 已售)，抓不到回 (None, None, None)。
+    剩餘：商品頁 _payload.json 的 detailProduct.stockQuantity
+    總量：文案裡的「限量 X,XXX 份」
+    已售：總量 - 剩餘
+    """
+    try:
+        url = f"https://giftshop-tw.line.me/products/{product_id}/_payload.json"
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            payload = json.load(r)
+        entry = None
+        for item in payload:
+            if isinstance(item, dict):
+                for k in item:
+                    if "productEnd" in k:
+                        entry = resolve(payload, item[k])
+                        break
+            if entry:
+                break
+        if not entry:
+            return (None, None, None)
+        prod = entry["productEnd"]["result"]["detailProduct"]
+        remaining = prod.get("stockQuantity")
+        text = (prod.get("sellerSpecialComment") or "") + "\n" + (prod.get("description") or "")
+        m = re.search(r"限量\s*([\d,]+)\s*份", text)
+        total = int(m.group(1).replace(",", "")) if m else None
+        sold = (total - remaining) if (total is not None and remaining is not None) else None
+        return (remaining, total, sold)
+    except Exception:
+        return (None, None, None)
+
+
 def build_message():
     payload = fetch_payload()
     entry = None
@@ -105,7 +142,13 @@ def build_message():
         lines.append(f"   原價 ${p.get('salePrice')} → 1元價 ${p.get('discountPrice')}")
         if status:
             lines.append(f"   狀態：{status}")
-        lines.append("   剩餘 / 總量 / 已售：未公開（此頁無此欄位，需登入查詢）")
+        remaining, total, sold = fetch_product_stock(p.get("id"))
+        if remaining is not None and total is not None:
+            lines.append(f"   剩餘 / 總量 / 已售：{remaining} / {total} / {sold}")
+        elif remaining is not None:
+            lines.append(f"   剩餘：{remaining}（總量未公開）")
+        else:
+            lines.append("   剩餘 / 總量 / 已售：未公開")
         lines.append(f"   連結：https://giftshop-tw.line.me/products/{p.get('id')}")
         lines.append("")
     lines.append("新客優惠券：")
