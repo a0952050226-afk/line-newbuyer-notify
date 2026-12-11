@@ -76,12 +76,42 @@ def fetch_payload():
         return json.load(r)
 
 
+def parse_activity_dates(html):
+    """活動頁的「2026年12月05日（六）00:00 - 2026年12月18日（五）23:59」
+    轉成 (2026-12-05 00:00, 2026-12-18 23:59)，抓不到回 (None, None)。
+    注意中間是 &nbsp;，要先換成空白。
+    """
+    try:
+        text = html.replace("&nbsp;", " ").replace("\\u0026nbsp;", " ")
+        m = re.search(
+            r"(\d{4})年(\d{1,2})月(\d{1,2})日[^0-9]{0,6}(\d{1,2}):(\d{2})\s*-\s*"
+            r"(\d{4})年(\d{1,2})月(\d{1,2})日[^0-9]{0,6}(\d{1,2}):(\d{2})",
+            text,
+        )
+        if not m:
+            return (None, None)
+        y1, mo1, d1, h1, mi1, y2, mo2, d2, h2, mi2 = [int(x) for x in m.groups()]
+        return (
+            f"{y1:04d}-{mo1:02d}-{d1:02d} {h1:02d}:{mi1:02d}",
+            f"{y2:04d}-{mo2:02d}-{d2:02d} {h2:02d}:{mi2:02d}",
+        )
+    except Exception:
+        return (None, None)
+
+
 def fetch_product_stock(product_id):
-    """回傳 (剩餘, 總量, 已售)，抓不到回 (None, None, None)。
+    """回傳 dict：剩餘 / 總量 / 已售 / 販售期間 / 活動期間。
     剩餘：商品頁 _payload.json 的 detailProduct.stockQuantity
     總量：文案裡的「限量 X,XXX 份」
     已售：總量 - 剩餘
+    販售期間：detailProduct.saleStartTimestamp ~ saleEndTimestamp
+    活動期間：文案裡的活動連結（external/buyer/...）頁面上的中文日期區間，
+    例如 7-ELEVEN 是 2026-12-05 00:00 ~ 2026-12-18 23:59。
+    抓不到的欄位是 None。
     """
+    out = {"remaining": None, "total": None, "sold": None,
+           "sale_start": None, "sale_end": None,
+           "activity_start": None, "activity_end": None}
     try:
         url = f"https://giftshop-tw.line.me/products/{product_id}/_payload.json"
         req = urllib.request.Request(url, headers=HEADERS)
@@ -97,16 +127,34 @@ def fetch_product_stock(product_id):
             if entry:
                 break
         if not entry:
-            return (None, None, None)
+            return out
         prod = entry["productEnd"]["result"]["detailProduct"]
-        remaining = prod.get("stockQuantity")
+        out["remaining"] = prod.get("stockQuantity")
+        out["sale_start"] = fmt_ts(prod.get("saleStartTimestamp"))
+        out["sale_end"] = fmt_ts(prod.get("saleEndTimestamp"))
         text = (prod.get("sellerSpecialComment") or "") + "\n" + (prod.get("description") or "")
         m = re.search(r"限量\s*([\d,]+)\s*份", text)
-        total = int(m.group(1).replace(",", "")) if m else None
-        sold = (total - remaining) if (total is not None and remaining is not None) else None
-        return (remaining, total, sold)
+        if m:
+            out["total"] = int(m.group(1).replace(",", ""))
+        if out["total"] is not None and out["remaining"] is not None:
+            out["sold"] = out["total"] - out["remaining"]
+        link_m = re.search(
+            r"https?://(?:giftshop-tw\.line\.me/external/buyer/[^\s\"'<>]+"
+            r"|[^\s\"'<>]*landpress\.line\.me/[^\s\"'<>]+)",
+            text,
+        )
+        if link_m:
+            try:
+                req2 = urllib.request.Request(link_m.group(0), headers=HEADERS)
+                with urllib.request.urlopen(req2, timeout=30) as r2:
+                    html = r2.read().decode("utf-8", errors="ignore")
+                a_start, a_end = parse_activity_dates(html)
+                out["activity_start"], out["activity_end"] = a_start, a_end
+            except Exception:
+                pass
+        return out
     except Exception:
-        return (None, None, None)
+        return out
 
 
 def build_message():
@@ -142,13 +190,18 @@ def build_message():
         lines.append(f"   原價 ${p.get('salePrice')} → 1元價 ${p.get('discountPrice')}")
         if status:
             lines.append(f"   狀態：{status}")
-        remaining, total, sold = fetch_product_stock(p.get("id"))
+        stock = fetch_product_stock(p.get("id"))
+        remaining, total, sold = stock["remaining"], stock["total"], stock["sold"]
         if remaining is not None and total is not None:
             lines.append(f"   剩餘 / 總量 / 已售：{remaining} / {total} / {sold}")
         elif remaining is not None:
             lines.append(f"   剩餘：{remaining}（總量未公開）")
         else:
             lines.append("   剩餘 / 總量 / 已售：未公開")
+        if stock["activity_start"] and stock["activity_end"]:
+            lines.append(f"   活動期間：{stock['activity_start']} ~ {stock['activity_end']}")
+        if stock["sale_start"] and stock["sale_end"]:
+            lines.append(f"   販售期間：{stock['sale_start']} ~ {stock['sale_end']}")
         lines.append(f"   連結：https://giftshop-tw.line.me/products/{p.get('id')}")
         lines.append("")
     lines.append("新客優惠券：")
