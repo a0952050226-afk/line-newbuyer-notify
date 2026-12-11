@@ -2,8 +2,9 @@ name: LINE 禮物新客查詢
 
 on:
   schedule:
-    - cron: "0 22 * * *"
-  workflow_dispatch:
+    # 每小時整點跑一次（UTC 整點 = 台北整點，時差固定 8 小時）
+    - cron: "0 * * * *"
+  workflow_dispatch:  # 也可以在 GitHub 網頁上手動按 Run workflow 測試
 
 jobs:
   check:
